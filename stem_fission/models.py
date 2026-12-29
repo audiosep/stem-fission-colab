@@ -140,4 +140,8 @@ def load_pretrained(
     with torch.device("meta"):
         model = module(config)
     model.load_state_dict({name: tensor.to(device, dtype) for name, tensor in state.items()}, assign=True)
+    if device.type == "cuda":
+        for child in model.modules():
+            if isinstance(child, nn.Conv2d):
+                child.to(memory_format=torch.channels_last)
     return model.eval().requires_grad_(False)

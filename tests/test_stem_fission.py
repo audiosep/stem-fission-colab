@@ -19,7 +19,7 @@ from torch import Tensor, nn
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig
-from stem_fission.pipeline import CHUNK_LENGTH, _default_device, _default_dtype
+from stem_fission.pipeline import CHUNK_LENGTH, OPT_IN_PRESETS, _default_device, _default_dtype
 from stem_fission.rotary import apply_rotary, rotary_embedding
 from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, RMSNorm, Separator, SeparatorConfig
 
@@ -441,6 +441,55 @@ class TpuSupportTest(unittest.TestCase):
                 self.assertTrue(features.isfinite().all())
                 self.assertTrue(stems.isfinite().all())
                 self.assertEqual(stems.dtype, torch.float32)
+
+
+class PerformanceAndPresetsTest(unittest.TestCase):
+    def test_existing_quality_definitions_unchanged_and_opt_in_presets_work(self) -> None:
+        self.assertEqual(QUALITY, {"medium": (1, 2), "high": (3, 2), "highest": (3, 4)})
+        self.assertEqual(set(OPT_IN_PRESETS), {"high-2p", "highest-2p", "highest-322"})
+        for preset, (passes, overlap, pps) in OPT_IN_PRESETS.items():
+            with self.subTest(preset=preset), patch("stem_fission.pipeline.load_pretrained"):
+                sep = StemSeparator.from_pretrained("v1-Large", quality=preset, device="cpu")
+                self.assertEqual((sep.passes, sep.overlap, sep.passes_per_stem), (passes, overlap, pps))
+
+    def test_passes_per_stem_and_adaptive_exit_run_cleanly(self) -> None:
+        encoder = random_model(AudioEncoder, ENCODER)
+        separators = {
+            ("vocals",): random_model(Separator, VARIANTS["refinement"]),
+            ("drums",): random_model(Separator, VARIANTS["refinement"]),
+        }
+        sep = StemSeparator(
+            encoder,
+            separators,
+            ["vocals", "drums", "other"],
+            residual="other",
+            passes=3,
+            overlap=2,
+            passes_per_stem={"vocals": 3, "drums": 2},
+            adaptive_exit_db=-10.0,
+        )
+        song = 0.1 * torch.randn(2, 24000)
+        stems = sep.separate(song, 48000)
+        self.assertEqual(list(stems), ["vocals", "drums", "other"])
+        for val in stems.values():
+            self.assertEqual(val.shape, song.shape)
+            self.assertTrue(val.isfinite().all())
+        torch.testing.assert_close(sum(stems.values()), song)
+
+    def test_micro_batch_matches_standard_separator(self) -> None:
+        mixture = 0.1 * torch.randn(1, 2, SAMPLE_RATE)
+        features = torch.randn(1, SAMPLE_RATE // HOP_LENGTH, 2, 1024)
+        for name, config in VARIANTS.items():
+            with self.subTest(name):
+                sep = random_model(Separator, config)
+                ref = sep(mixture, features, passes=2)
+                batched = sep(mixture, features, passes=2, micro_batch=True)
+                torch.testing.assert_close(batched, ref, rtol=1e-4, atol=1e-4)
+
+    def test_cli_parses_passes_per_stem_and_opt_in_presets(self) -> None:
+        parsed = cli._parse_passes_per_stem("vocals=3, drums=2, bass=2")
+        self.assertEqual(parsed, {"vocals": 3, "drums": 2, "bass": 2})
+        self.assertIsNone(cli._parse_passes_per_stem(None))
 
 
 if __name__ == "__main__":

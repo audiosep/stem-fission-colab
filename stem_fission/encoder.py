@@ -14,7 +14,7 @@ from torch import Tensor, nn
 from torchaudio.functional import melscale_fbanks, resample
 
 from stem_fission import separator
-from stem_fission.rotary import apply_rotary, rotary_embedding
+from stem_fission.rotary import apply_rotary_qk, rotary_embedding
 
 SAMPLE_RATE = 24000
 N_FFT = 1024
@@ -40,15 +40,35 @@ class EncoderConfig:
     loudest_channel: bool = False  # encode the louder channel instead of the mean of both
 
 
+_HANN_CACHE: dict[tuple[int, str], Tensor] = {}
+_FBANK_CACHE: dict[tuple[int, int, int, str], Tensor] = {}
+
+
+def _cached_hann(n_fft: int, device: torch.device) -> Tensor:
+    key = (n_fft, str(device))
+    if key not in _HANN_CACHE:
+        _HANN_CACHE[key] = torch.hann_window(n_fft, device=device)
+    return _HANN_CACHE[key]
+
+
+def _cached_fbanks(n_freqs: int, sample_rate: int, n_mels: int, device: torch.device) -> Tensor:
+    key = (n_freqs, sample_rate, n_mels, str(device))
+    if key not in _FBANK_CACHE:
+        with device:
+            _FBANK_CACHE[key] = melscale_fbanks(
+                n_freqs, 0.0, sample_rate / 2, n_mels, sample_rate, "slaney", "slaney"
+            )
+    return _FBANK_CACHE[key]
+
+
 def log_mel_spectrogram(audio: Tensor) -> Tensor:
     """Maps mono ``audio`` [batch, samples] at ``SAMPLE_RATE`` to [batch, samples // HOP_LENGTH, N_MELS]."""
     padding = (N_FFT - HOP_LENGTH) // 2
     audio = F.pad(audio, (padding, padding), mode="reflect")
-    window = torch.hann_window(N_FFT, device=audio.device)
+    window = _cached_hann(N_FFT, audio.device)
     spectrum = torch.stft(audio, N_FFT, HOP_LENGTH, window=window, center=False, return_complex=True)
     magnitude = torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
-    with audio.device:
-        filters = melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
+    filters = _cached_fbanks(N_FFT // 2 + 1, SAMPLE_RATE, N_MELS, audio.device)
     mel = magnitude.transpose(1, 2) @ filters
     return (mel.clamp(min=1e-5).log() - MEL_MEAN) / MEL_STD
 
@@ -69,7 +89,8 @@ class EncoderBlock(nn.Module):
     def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
         qkv = self.qkv(self.attention_norm(x)).unflatten(-1, (3, self.heads, -1))
         q, k, v = qkv.permute(2, 0, 3, 1, 4)
-        attended = F.scaled_dot_product_attention(apply_rotary(q, rotary), apply_rotary(k, rotary), v)
+        q, k = apply_rotary_qk(q, k, rotary)
+        attended = F.scaled_dot_product_attention(q, k, v)
         x = x + self.attention_out(attended.transpose(1, 2).flatten(-2))
 
         gate, value = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)

@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from stem_fission.rotary import apply_rotary, rotary_embedding
+from stem_fission.rotary import apply_rotary_qk, rotary_embedding
 
 SAMPLE_RATE = 44100
 CHANNELS = 2
@@ -20,6 +20,10 @@ N_FFT = 2048
 HOP_LENGTH = 441
 N_FREQS = N_FFT // 2 + 1
 HEAD_DIM = 64
+
+_NATIVE_CUDA_FP16_RMSNORM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 14)
+_ROTARY_CACHE: dict[tuple[int, str], Tensor] = {}
+_SEP_HANN_CACHE: dict[tuple[int, str], Tensor] = {}
 
 
 @dataclass(frozen=True)
@@ -59,14 +63,20 @@ class SeparatorConfig:
 
 
 class RMSNorm(nn.RMSNorm):
-    """RMSNorm that computes in float32 for float16 inputs or weights.
+    """RMSNorm that computes in float32 for float16 inputs or weights when needed.
 
     Avoids ``eps`` underflowing to zero (e.g. ``1e-24``) and ``x**2`` overflowing
     above ``|x| >= 256`` in float16 while keeping the same ``state_dict`` schema.
+    On CUDA PyTorch >= 2.14, native ``F.rms_norm`` accumulates in float32 registers
+    internally (bit-exact with zero float32 HBM copy).
     """
 
     def forward(self, x: Tensor) -> Tensor:
         if x.dtype == torch.float16 or (self.weight is not None and self.weight.dtype == torch.float16):
+            if _NATIVE_CUDA_FP16_RMSNORM and x.is_cuda and x.dtype == torch.float16 and (
+                self.weight is None or self.weight.dtype == torch.float16
+            ):
+                return F.rms_norm(x, self.normalized_shape, self.weight, self.eps)
             weight = None if self.weight is None else self.weight.float()
             return F.rms_norm(x.float(), self.normalized_shape, weight, self.eps).to(x.dtype)
         return super().forward(x)
@@ -92,10 +102,9 @@ class Attention(nn.Module):
     def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
         x = self.norm(x)
         q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
+        q, k = apply_rotary_qk(q, k, rotary)
         attn_mask = None if self.bias is None else self.bias.unsqueeze(0)
-        attended = F.scaled_dot_product_attention(
-            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=attn_mask
-        )
+        attended = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         if self.value_gain is not None:
             attended = attended + self.value_gain * v
         gated = attended.transpose(1, 2) * self.gate(x).sigmoid().unsqueeze(-1)
@@ -146,13 +155,27 @@ class AxialLayer(nn.Module):
         self.time = TransformerBlock(config, conv_kernel=config.conv_kernel)
         self.band = TransformerBlock(config, bias_length=config.bands if config.band_bias else 0)
 
-    def forward(self, x: Tensor, time_rotary: Tensor, band_rotary: Tensor) -> Tensor:
+    def forward(self, x: Tensor, time_rotary: Tensor, band_rotary: Tensor, *, micro_batch: bool = False) -> Tensor:
         """Updates the tokens ``x`` [batch, frames, bands, dim]."""
         batch, frames, bands, _ = x.shape
-        x = self.time(x.transpose(1, 2).flatten(0, 1), time_rotary)
-        x = x.unflatten(0, (batch, bands)).transpose(1, 2)
-        x = self.band(x.flatten(0, 1), band_rotary)
-        return x.unflatten(0, (batch, frames))
+        if not micro_batch:
+            x = self.time(x.transpose(1, 2).flatten(0, 1), time_rotary)
+            x = x.unflatten(0, (batch, bands)).transpose(1, 2)
+            x = self.band(x.flatten(0, 1), band_rotary)
+            return x.unflatten(0, (batch, frames))
+        bchunk = 64
+        fchunk = 128
+        xt = x.transpose(1, 2).flatten(0, 1)
+        xt_out = torch.empty_like(xt)
+        for i in range(0, xt.shape[0], batch * bchunk):
+            j = min(i + batch * bchunk, xt.shape[0])
+            xt_out[i:j] = self.time(xt[i:j], time_rotary)
+        xb = xt_out.unflatten(0, (batch, bands)).transpose(1, 2).flatten(0, 1)
+        xb_out = torch.empty_like(xb)
+        for i in range(0, xb.shape[0], batch * fchunk):
+            j = min(i + batch * fchunk, xb.shape[0])
+            xb_out[i:j] = self.band(xb[i:j], band_rotary)
+        return xb_out.unflatten(0, (batch, frames))
 
 
 class Downsample(nn.Module):
@@ -205,7 +228,23 @@ class SpectralAttention(nn.Module):
         key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
         k, v = key_value.permute(3, 0, 2, 1, 4)
         q = self.queries.expand(batch * frames, -1, -1, -1)
-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias.unsqueeze(0))
+        q_len, k_len, head_dim = q.shape[2], k.shape[2], q.shape[3]
+        bias = self.bias.unsqueeze(0)
+        if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and (
+            head_dim < 32 or q_len % 8 != 0 or k_len % 8 != 0
+        ):
+            d_pad = max(0, 32 - head_dim)
+            q_pad = (8 - q_len % 8) % 8
+            k_pad = (8 - k_len % 8) % 8
+            q_s = F.pad(q, (0, d_pad, 0, q_pad))
+            k_s = F.pad(k, (0, d_pad, 0, k_pad))
+            v_s = F.pad(v, (0, d_pad, 0, k_pad))
+            b_s = F.pad(bias, (0, k_pad, 0, q_pad), value=float("-inf"))
+            x = F.scaled_dot_product_attention(q_s, k_s, v_s, attn_mask=b_s, scale=head_dim**-0.5)[
+                :, :, :q_len, :head_dim
+            ]
+        else:
+            x = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = self.out(x.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
 
         value, gate = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)
@@ -224,10 +263,18 @@ class SpectralEncoder(nn.Module):
         self.conv_out = nn.Conv2d(dim, config.dim, kernel_size=3, padding=1)
         self.norm_out = rms_norm(config.dim, eps=1e-6)
 
-    def forward(self, spectrum: Tensor) -> Tensor:
+    def forward(self, spectrum: Tensor, *, micro_batch: bool = False) -> Tensor:
         """Maps ``spectrum`` [batch, channels, frames, freqs] to [batch, frames, bands, dim]."""
+        if spectrum.is_cuda:
+            spectrum = spectrum.to(memory_format=torch.channels_last)
         x = self.norm_in(self.conv_in(spectrum).permute(0, 2, 3, 1))
-        x = self.attention(x).permute(0, 3, 1, 2)
+        if micro_batch:
+            x = torch.cat([self.attention(x[:, i : i + 64]) for i in range(0, x.shape[1], 64)], dim=1)
+        else:
+            x = self.attention(x)
+        x = x.permute(0, 3, 1, 2)
+        if x.is_cuda:
+            x = x.to(memory_format=torch.channels_last)
         return self.norm_out(self.conv_out(x).permute(0, 2, 3, 1))
 
 
@@ -241,10 +288,20 @@ class SpectralDecoder(nn.Module):
         self.attention = SpectralAttention(dim, config.spectral_heads, queries=N_FREQS, keys=config.bands)
         self.conv_out = nn.Conv2d(dim, channels, kernel_size=3, padding=1)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, micro_batch: bool = False) -> Tensor:
         """Maps ``x`` [batch, frames, bands, dim] to [batch, channels, frames, freqs]."""
-        x = self.conv_in(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        return self.conv_out(self.attention(x).permute(0, 3, 1, 2))
+        x = x.permute(0, 3, 1, 2)
+        if x.is_cuda:
+            x = x.to(memory_format=torch.channels_last)
+        x = self.conv_in(x).permute(0, 2, 3, 1)
+        if micro_batch:
+            x = torch.cat([self.attention(x[:, i : i + 64]) for i in range(0, x.shape[1], 64)], dim=1)
+        else:
+            x = self.attention(x)
+        x = x.permute(0, 3, 1, 2)
+        if x.is_cuda:
+            x = x.to(memory_format=torch.channels_last)
+        return self.conv_out(x)
 
 
 class Adapter(nn.Module):
@@ -260,7 +317,7 @@ class Adapter(nn.Module):
 
     def forward(self, features: Tensor) -> Tensor:
         """Maps ``features`` [batch, frames, layers, feature_dim] to [batch, frames, 1, dim]."""
-        x = (features * self.layer_weight).sum(2) + self.layer_bias
+        x = torch.einsum("bflc,lc->bfc", features, self.layer_weight) + self.layer_bias
         x = self.proj_out(F.gelu(self.proj_in(x)))
         return self.conv(x.transpose(1, 2)).transpose(1, 2).unsqueeze(2)
 
@@ -289,32 +346,59 @@ class Separator(nn.Module):
         self.downsample = nn.ModuleList(Downsample(config.dim) for _ in range(levels))
         self.upsample = nn.ModuleList(Upsample(config.dim) for _ in range(levels))
 
-    def forward(self, mixture: Tensor, features: Tensor, passes: int = 1) -> Tensor:
+    def forward(
+        self,
+        mixture: Tensor,
+        features: Tensor,
+        passes: int = 1,
+        *,
+        adaptive_exit_db: float | None = None,
+        micro_batch: bool = False,
+    ) -> Tensor:
         """Separates ``mixture`` [batch, channels, samples] into [batch, stems, channels, samples].
 
         ``features`` [batch, frames, layers, feature_dim] may end before the mixture does.
         ``passes`` sets the refinement passes of an iterative separator.
+        ``adaptive_exit_db`` optionally stops refinement early once the relative change between
+        consecutive passes drops below the given threshold in dB.
         """
         strides = (1, *self.config.strides)
         residuals = [adapter(features[:, ::stride]) for adapter, stride in zip(self.adapters, strides)]
         mixture = mixture.unsqueeze(1)
         if self.pass_embedding is None:
-            return self._estimate(mixture, residuals)
+            return self._estimate(mixture, residuals, micro_batch=micro_batch)
 
         estimates = (mixture / self.outputs).expand(-1, self.outputs, -1, -1)
+        previous = None
         for step in range(passes):
             embedding = self.pass_embedding[min(step, len(self.pass_embedding) - 1)]
-            estimates = self._estimate(estimates, residuals, embedding)
+            estimates = self._estimate(estimates, residuals, embedding, micro_batch=micro_batch)
             estimates = estimates + (mixture - estimates.sum(1, keepdim=True)) / self.outputs
+            if adaptive_exit_db is not None and step < passes - 1:
+                current = estimates[:, : self.config.stems]
+                if previous is not None:
+                    num = (current - previous).double().square().sum().item()
+                    den = current.double().square().sum().item()
+                    rel_db = 10.0 * math.log10(num / max(den, 1e-12)) if num > 0 else float("-inf")
+                    if rel_db < adaptive_exit_db:
+                        break
+                previous = current.clone()
         return estimates[:, : self.config.stems]
 
-    def _estimate(self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None) -> Tensor:
+    def _estimate(
+        self,
+        sources: Tensor,
+        residuals: list[Tensor],
+        embedding: Tensor | None = None,
+        *,
+        micro_batch: bool = False,
+    ) -> Tensor:
         """Masks ``sources`` [batch, inputs, channels, samples] into [batch, outputs, channels, samples]."""
         batch, inputs, channels, samples = sources.shape
         device = sources.device
         # Run complex STFT/ISTFT on CPU for TPU/XLA devices where complex ops are unsupported or slow.
         spec_sources = sources.cpu() if device.type in ("xla", "tpu") else sources
-        window = torch.hann_window(N_FFT, device=spec_sources.device)
+        window = _cached_hann(N_FFT, spec_sources.device)
         spectrum = torch.stft(spec_sources.flatten(0, 2), N_FFT, HOP_LENGTH, window=window, return_complex=True)
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
@@ -323,9 +407,13 @@ class Separator(nn.Module):
         if target_dtype == torch.float16:
             peak = x.abs().amax(dim=(1, 2, 3), keepdim=True)
             x = x / (peak / 32768.0).clamp(min=1.0)
-        masks = self._transform(x.to(device=device, dtype=target_dtype), residuals, embedding).to(
-            device=spec_sources.device, dtype=torch.float32
-        )
+        x_in = x.to(device=device, dtype=target_dtype)
+        transform = getattr(self, "_compiled_transform", None) or self._transform
+        if micro_batch and transform is self._transform:
+            raw_masks = self._transform(x_in, residuals, embedding, micro_batch=True)
+        else:
+            raw_masks = transform(x_in, residuals, embedding)
+        masks = raw_masks.to(device=spec_sources.device, dtype=torch.float32)
         real, imaginary = masks.unflatten(1, (2, self.outputs, inputs, channels)).unbind(1)
         spectrum = (torch.complex(real, imaginary) * spectrum.unsqueeze(1)).sum(2)
 
@@ -333,9 +421,16 @@ class Separator(nn.Module):
         estimates = torch.istft(spectrum, N_FFT, HOP_LENGTH, window=window, length=samples)
         return estimates.unflatten(0, (batch, self.outputs, channels)).to(device)
 
-    def _transform(self, spectrum: Tensor, residuals: list[Tensor], embedding: Tensor | None) -> Tensor:
+    def _transform(
+        self,
+        spectrum: Tensor,
+        residuals: list[Tensor],
+        embedding: Tensor | None,
+        *,
+        micro_batch: bool = False,
+    ) -> Tensor:
         """Predicts masks from ``spectrum`` [batch, channels, frames, freqs]."""
-        x = self.encoder(spectrum)
+        x = self.encoder(spectrum, micro_batch=micro_batch)
         if embedding is not None:
             x = x + embedding
         x = _add_residual(x, residuals[0])
@@ -350,9 +445,9 @@ class Separator(nn.Module):
                 skip = skips.pop()
                 x = self.upsample[len(skips)](x, skip)
             stride = next_stride
-            x = layer(x, _rotary(x.shape[1], x.device), band_rotary)
+            x = layer(x, _rotary(x.shape[1], x.device), band_rotary, micro_batch=micro_batch)
             x = _add_residual(x, residual)
-        return self.decoder(x)
+        return self.decoder(x, micro_batch=micro_batch)
 
 
 def _add_residual(x: Tensor, residual: Tensor) -> Tensor:
@@ -360,6 +455,16 @@ def _add_residual(x: Tensor, residual: Tensor) -> Tensor:
     return x + F.pad(residual, (0, 0, 0, 0, 0, x.shape[1] - residual.shape[1]))
 
 
+def _cached_hann(n_fft: int, device: torch.device) -> Tensor:
+    key = (n_fft, str(device))
+    if key not in _SEP_HANN_CACHE:
+        _SEP_HANN_CACHE[key] = torch.hann_window(n_fft, device=device)
+    return _SEP_HANN_CACHE[key]
+
+
 def _rotary(length: int, device: torch.device) -> Tensor:
-    frequencies = 10000 ** (-torch.arange(0, HEAD_DIM, 2, device=device) / HEAD_DIM)
-    return rotary_embedding(torch.outer(torch.arange(length, device=device), frequencies))
+    key = (length, str(device))
+    if key not in _ROTARY_CACHE:
+        frequencies = 10000 ** (-torch.arange(0, HEAD_DIM, 2, device=device) / HEAD_DIM)
+        _ROTARY_CACHE[key] = rotary_embedding(torch.outer(torch.arange(length, device=device), frequencies))
+    return _ROTARY_CACHE[key]

@@ -56,6 +56,27 @@ def _default_dtype(device: torch.device) -> torch.dtype:
 # Refinement passes per chunk and number of chunks that cover each sample.
 QUALITY = {"medium": (1, 2), "high": (3, 2), "highest": (3, 4)}
 
+# Opt-in presets (off by default; existing medium/high/highest definitions stay unchanged).
+# Each entry maps preset name -> (passes, overlap, passes_per_stem).
+OPT_IN_PRESETS: dict[str, tuple[int, int, dict[str, int] | None]] = {
+    "high-2p": (2, 2, None),
+    "highest-2p": (2, 4, None),
+    "highest-322": (3, 4, {"vocals": 3, "drums": 2, "bass": 2}),
+}
+ALL_QUALITY = (*QUALITY, *OPT_IN_PRESETS)
+
+
+def _resolve_quality(
+    quality: str, passes_per_stem: dict[str, int] | None
+) -> tuple[int, int, dict[str, int] | None]:
+    if quality in QUALITY:
+        passes, overlap = QUALITY[quality]
+        return passes, overlap, passes_per_stem
+    if quality in OPT_IN_PRESETS:
+        passes, overlap, default_pps = OPT_IN_PRESETS[quality]
+        return passes, overlap, passes_per_stem if passes_per_stem is not None else default_pps
+    raise KeyError(f"unknown quality preset {quality!r}; choose from {', '.join(ALL_QUALITY)}")
+
 
 class StemSeparator:
     """Separates songs of any length into stems.
@@ -79,6 +100,9 @@ class StemSeparator:
         extend_edges: bool = True,
         passes: int = 1,
         overlap: int = 2,
+        passes_per_stem: dict[str, int] | None = None,
+        adaptive_exit_db: float | None = None,
+        low_vram: bool = False,
     ) -> None:
         self.encoder = encoder
         self.separators = separators
@@ -87,6 +111,10 @@ class StemSeparator:
         self.extend_edges = extend_edges
         self.passes = passes
         self.overlap = overlap
+        self.passes_per_stem = dict(passes_per_stem) if passes_per_stem else None
+        self.adaptive_exit_db = adaptive_exit_db
+        self.low_vram = low_vram
+        self._window_cache: dict[tuple[int, bool, bool], Tensor] = {}
 
     @classmethod
     def from_pretrained(
@@ -98,22 +126,35 @@ class StemSeparator:
         device: str | torch.device | None = None,
         dtype: torch.dtype | None = None,
         weights_dir: str | Path | None = None,
+        passes_per_stem: dict[str, int] | None = None,
+        adaptive_exit_db: float | None = None,
+        low_vram: bool = False,
+        compile_model: bool = False,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
         Args:
             model: One of ``MODELS``: "v1-Large", "v1-Small" or "dereverb-v1-Large".
             stems: Stems to separate, by default all that the model supports.
-            quality: "medium", "high" or "highest", from fastest to best. Defaults to "medium"
-                for v1-Small and to "highest" for the other models.
+            quality: "medium", "high" or "highest" (exact defaults), or opt-in preset
+                "high-2p", "highest-2p" or "highest-322". Defaults to "medium" for v1-Small
+                and to "highest" for the other models.
             device: Defaults to CUDA, then TPU/XLA when available, and to the CPU otherwise.
             dtype: Defaults to bfloat16 on TPU/XLA and Ampere+ CUDA, float16 on pre-Ampere CUDA,
                 and float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
+            passes_per_stem: Optional per-stem refinement pass override (e.g. ``{"vocals": 3, "drums": 2}``).
+            adaptive_exit_db: Optional early-exit threshold in dB between refinement passes.
+            low_vram: When True, stages encoder offload, runs one separator at a time, and
+                micro-batches attention/FFN layers (~2.3 GiB peak VRAM on v1-Large fp16).
+            compile_model: When True on CUDA, compiles separator ``_transform`` with
+                ``torch.compile(mode="default")`` (not combined with ``low_vram`` micro-batching).
         """
         spec = MODELS[model]
-        passes, overlap = QUALITY[spec.default_quality if quality is None else quality]
+        passes, overlap, resolved_pps = _resolve_quality(
+            spec.default_quality if quality is None else quality, passes_per_stem
+        )
         stems = spec.stems if stems is None else tuple(stems)
         if not stems:
             raise ValueError("stems must name at least one stem")
@@ -131,6 +172,10 @@ class StemSeparator:
             for names, weights in spec.separator_weights.items()
             if spec.residual in stems or not set(names).isdisjoint(stems)
         }
+        if compile_model and device.type == "cuda" and not low_vram and hasattr(torch, "compile"):
+            for separator in separators.values():
+                if hasattr(separator, "_transform"):
+                    separator._compiled_transform = torch.compile(separator._transform, mode="default")
         return cls(
             encoder,
             separators,
@@ -139,6 +184,9 @@ class StemSeparator:
             extend_edges=spec.extend_edges,
             passes=passes,
             overlap=overlap,
+            passes_per_stem=resolved_pps,
+            adaptive_exit_db=adaptive_exit_db,
+            low_vram=low_vram,
         )
 
     @property
@@ -155,10 +203,21 @@ class StemSeparator:
             raise ValueError(f"expected a mono or stereo waveform [channels, samples], got {list(waveform.shape)}")
         waveform = waveform.to("cpu", torch.float32).expand(CHANNELS, -1)
         estimates = self._separate_song(self._resample(waveform, sample_rate, SAMPLE_RATE))
-        stems = {}
-        for stem, estimate in estimates.items():
-            estimate = self._resample(estimate, SAMPLE_RATE, sample_rate)
-            stems[stem] = F.pad(estimate, (0, waveform.shape[1] - estimate.shape[1]))  # pads or trims
+        names = list(estimates)
+        if names and sample_rate != SAMPLE_RATE:
+            stacked = torch.stack([estimates[name] for name in names], dim=0)
+            resampled = self._resample(stacked.flatten(0, 1), SAMPLE_RATE, sample_rate).unflatten(
+                0, (len(names), CHANNELS)
+            )
+            stems = {
+                name: F.pad(resampled[i], (0, waveform.shape[1] - resampled[i].shape[1]))
+                for i, name in enumerate(names)
+            }
+        else:
+            stems = {
+                name: F.pad(estimate, (0, waveform.shape[1] - estimate.shape[1]))
+                for name, estimate in estimates.items()
+            }
         if self.residual in self.stems:
             stems[self.residual] = waveform - sum(stems.values())
         return {stem: stems[stem] for stem in self.stems}
@@ -177,6 +236,23 @@ class StemSeparator:
             beta=14.77,
         ).cpu()
 
+    def _passes_for(self, stems: tuple[str, ...]) -> int:
+        if not self.passes_per_stem:
+            return self.passes
+        return max(self.passes_per_stem.get(stem, self.passes) for stem in stems)
+
+    def _call_separator(self, separator: Separator, chunk: Tensor, features: Tensor | None, stems: tuple[str, ...]) -> Tensor:
+        passes = self._passes_for(stems)
+        if self.adaptive_exit_db is None and not self.low_vram:
+            return separator(chunk, features, passes)
+        return separator(
+            chunk,
+            features,
+            passes,
+            adaptive_exit_db=self.adaptive_exit_db,
+            micro_batch=self.low_vram,
+        )
+
     def _separate_song(self, mixture: Tensor) -> dict[str, Tensor]:
         """Separates ``mixture`` [channels, samples] at ``SAMPLE_RATE`` into stems of the same shape."""
         samples = mixture.shape[-1]
@@ -193,23 +269,79 @@ class StemSeparator:
         names = [stem for stems in self.separators for stem in stems]
         total = torch.zeros(len(names), *mixture.shape)
         weight = torch.zeros(mixture.shape[-1])
+        device = self.device
+        if self.low_vram and device.type == "cuda":
+            return self._separate_song_staged(mixture, starts, names, total, weight, padding, samples, device)
         for start in starts:
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
-            total[..., start:end] += estimates.cpu()
-            weight[start:end] += window.cpu()
+            estimates = self._separate_chunk(mixture[:, start:end].to(device)).cpu()
+            total[..., start:end] += window * estimates
+            weight[start:end] += window
+        return dict(zip(names, (total / weight)[..., padding : padding + samples]))
+
+    def _separate_song_staged(
+        self,
+        mixture: Tensor,
+        starts: list[int],
+        names: list[str],
+        total: Tensor,
+        weight: Tensor,
+        padding: int,
+        samples: int,
+        device: torch.device,
+    ) -> dict[str, Tensor]:
+        """Low-VRAM two-stage path: encoder offload followed by one separator at a time."""
+        features_list = []
+        lengths = []
+        for start in starts:
+            end = min(start + CHUNK_LENGTH, mixture.shape[-1])
+            chunk = mixture[:, start:end].unsqueeze(0).to(device)
+            feat = self.encoder(chunk)
+            features_list.append(None if feat is None else feat.cpu())
+            lengths.append(end - start)
+        self.encoder.to("cpu")
+        for separator in self.separators.values():
+            separator.to("cpu")
+        torch.cuda.empty_cache()
+
+        row = 0
+        for stems, separator in self.separators.items():
+            separator.to(device)
+            for idx, start in enumerate(starts):
+                length = lengths[idx]
+                end = start + length
+                chunk = mixture[:, start:end].unsqueeze(0).to(device)
+                mode = "reflect" if self.extend_edges and length > CHUNK_LENGTH // 2 else "constant"
+                chunk = F.pad(chunk, (0, CHUNK_LENGTH - length), mode=mode)
+                feat = features_list[idx]
+                feat_dev = None if feat is None else feat.to(device)
+                estimates = self._call_separator(separator, chunk, feat_dev, stems)[0, ..., :length].cpu()
+                window = self._window(length, first=start == 0, last=end == mixture.shape[-1])
+                total[row : row + len(stems), :, start:end] += window * estimates
+                if row == 0:
+                    weight[start:end] += window
+            row += len(stems)
+            separator.to("cpu")
+            torch.cuda.empty_cache()
+
+        self.encoder.to(device)
+        for separator in self.separators.values():
+            separator.to(device)
         return dict(zip(names, (total / weight)[..., padding : padding + samples]))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
-        """Weights of a chunk, which fades in and out except at the ends of the song."""
-        fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
-        window = torch.ones(length, device=self.device)
-        if not first:
-            window[:fade] = torch.linspace(0, 1, fade, device=self.device)[:length]
-        if not last:
-            window[length - fade :] = torch.linspace(1, 0, fade, device=self.device)
-        return window
+        """Cached CPU weights of a chunk, which fades in and out except at the ends of the song."""
+        key = (length, first, last)
+        if key not in self._window_cache:
+            fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
+            window = torch.ones(length)
+            if not first:
+                window[:fade] = torch.linspace(0, 1, fade)[:length]
+            if not last:
+                window[length - fade :] = torch.linspace(1, 0, fade)
+            self._window_cache[key] = window
+        return self._window_cache[key]
 
     def _separate_chunk(self, chunk: Tensor) -> Tensor:
         """Separates ``chunk`` [channels, samples] into [stems, channels, samples]."""
@@ -218,5 +350,7 @@ class StemSeparator:
         features = self.encoder(chunk)
         mode = "reflect" if self.extend_edges and samples > CHUNK_LENGTH // 2 else "constant"
         chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
-        estimates = [separator(chunk, features, self.passes) for separator in self.separators.values()]
+        estimates = [
+            self._call_separator(separator, chunk, features, stems) for stems, separator in self.separators.items()
+        ]
         return torch.cat(estimates, dim=1)[0, ..., :samples]
