@@ -20,6 +20,14 @@ from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator
 
 CHUNK_LENGTH = 8 * SAMPLE_RATE
 
+
+def _default_dtype(device: torch.device) -> torch.dtype:
+    """Selects bfloat16 on Ampere+ CUDA, float16 on pre-Ampere CUDA (e.g. T4), and float32 otherwise."""
+    if device.type != "cuda":
+        return torch.float32
+    major, _ = torch.cuda.get_device_capability(device)
+    return torch.bfloat16 if major >= 8 else torch.float16
+
 # Refinement passes per chunk and number of chunks that cover each sample.
 QUALITY = {"medium": (1, 2), "high": (3, 2), "highest": (3, 4)}
 
@@ -74,7 +82,7 @@ class StemSeparator:
             quality: "medium", "high" or "highest", from fastest to best. Defaults to "medium"
                 for v1-Small and to "highest" for the other models.
             device: Defaults to CUDA when it is available and to the CPU otherwise.
-            dtype: Defaults to bfloat16 on CUDA and to float32 otherwise.
+            dtype: Defaults to bfloat16 on Ampere+ CUDA, float16 on pre-Ampere CUDA, and float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
         """
@@ -86,7 +94,7 @@ class StemSeparator:
         if unknown := set(stems) - set(spec.stems):
             raise ValueError(f"{model} separates {', '.join(spec.stems)}, not {', '.join(sorted(unknown))}")
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        dtype = dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
+        dtype = dtype or _default_dtype(device)
 
         load = partial(load_pretrained, device=device, dtype=dtype, weights_dir=weights_dir)
         encoder = load(AudioEncoder, spec.encoder, spec.encoder_weights)

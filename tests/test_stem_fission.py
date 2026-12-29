@@ -19,8 +19,8 @@ from torch import Tensor, nn
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig
-from stem_fission.pipeline import CHUNK_LENGTH
-from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, Separator, SeparatorConfig
+from stem_fission.pipeline import CHUNK_LENGTH, _default_dtype
+from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, RMSNorm, Separator, SeparatorConfig
 
 ENCODER = EncoderConfig(dim=128, depth=1, heads=2)
 SEPARATOR = {
@@ -341,6 +341,54 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("--device", self.stderr.getvalue())
         self.run_cli(song, "--device", "cpu", "--output-dir", self.directory / "out")
         self.assertEqual(self.stderr.getvalue(), "")
+
+
+class Float16SafetyTest(unittest.TestCase):
+    def test_rmsnorm_fp16_matches_fp32_on_extreme_inputs(self) -> None:
+        ref = nn.RMSNorm(16, eps=1e-24).requires_grad_(False)
+        norm = RMSNorm(16, eps=1e-24).requires_grad_(False)
+        norm.load_state_dict(ref.state_dict())
+        norm_fp16 = norm.to(torch.float16)
+        self.assertIsInstance(norm_fp16, nn.RMSNorm)
+        for name, value in (
+            ("zeros", torch.zeros(2, 16)),
+            ("subnormal", torch.full((2, 16), 1e-7)),
+            ("normal", torch.randn(2, 16)),
+            ("above_sqrt_max", torch.full((2, 16), 300.0)),
+            ("large", torch.full((2, 16), 30000.0)),
+        ):
+            with self.subTest(name):
+                y = norm_fp16(value.to(torch.float16))
+                expected = ref(value.to(torch.float16).float()).to(torch.float16)
+                self.assertTrue(y.isfinite().all())
+                self.assertEqual(y.dtype, torch.float16)
+                torch.testing.assert_close(y, expected, rtol=1e-3, atol=1e-3)
+
+    def test_models_stay_finite_in_fp16_including_silence_and_extreme_level(self) -> None:
+        t = torch.arange(SAMPLE_RATE, dtype=torch.float32) / SAMPLE_RATE
+        inputs = {
+            "silence": torch.zeros(1, 2, SAMPLE_RATE),
+            "tiny": torch.full((1, 2, SAMPLE_RATE), 1e-7),
+            "normal": 0.1 * torch.randn(1, 2, SAMPLE_RATE),
+            "extreme_sine": (400.0 * torch.sin(2 * torch.pi * 1000 * t)).expand(1, 2, -1),
+        }
+        encoder = random_model(AudioEncoder, ENCODER).to(torch.float16)
+        for variant, config in VARIANTS.items():
+            separator = random_model(Separator, config).to(torch.float16)
+            for name, audio in inputs.items():
+                with self.subTest(variant=variant, input=name):
+                    features = encoder(audio)
+                    stems = separator(audio, features, passes=2)
+                    self.assertTrue(features.isfinite().all())
+                    self.assertTrue(stems.isfinite().all())
+                    self.assertEqual(stems.dtype, torch.float32)
+
+    def test_default_dtype_selects_fp16_on_pre_ampere_cuda(self) -> None:
+        self.assertEqual(_default_dtype(torch.device("cpu")), torch.float32)
+        with patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+            self.assertEqual(_default_dtype(torch.device("cuda")), torch.float16)
+        with patch("torch.cuda.get_device_capability", return_value=(8, 0)):
+            self.assertEqual(_default_dtype(torch.device("cuda")), torch.bfloat16)
 
 
 if __name__ == "__main__":

@@ -58,8 +58,22 @@ class SeparatorConfig:
     band_bias: bool = False
 
 
-def rms_norm(dim: int, eps: float = 1e-24) -> nn.RMSNorm:
-    return nn.RMSNorm(dim, eps=eps)
+class RMSNorm(nn.RMSNorm):
+    """RMSNorm that computes in float32 for float16 inputs or weights.
+
+    Avoids ``eps`` underflowing to zero (e.g. ``1e-24``) and ``x**2`` overflowing
+    above ``|x| >= 256`` in float16 while keeping the same ``state_dict`` schema.
+    """
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.dtype == torch.float16 or (self.weight is not None and self.weight.dtype == torch.float16):
+            weight = None if self.weight is None else self.weight.float()
+            return F.rms_norm(x.float(), self.normalized_shape, weight, self.eps).to(x.dtype)
+        return super().forward(x)
+
+
+def rms_norm(dim: int, eps: float = 1e-24) -> RMSNorm:
+    return RMSNorm(dim, eps=eps)
 
 
 class Attention(nn.Module):
@@ -78,8 +92,9 @@ class Attention(nn.Module):
     def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
         x = self.norm(x)
         q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, HEAD_DIM)).permute(2, 0, 3, 1, 4)
+        attn_mask = None if self.bias is None else self.bias.unsqueeze(0)
         attended = F.scaled_dot_product_attention(
-            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=self.bias
+            apply_rotary(q, rotary), apply_rotary(k, rotary), v, attn_mask=attn_mask
         )
         if self.value_gain is not None:
             attended = attended + self.value_gain * v
@@ -190,7 +205,7 @@ class SpectralAttention(nn.Module):
         key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
         k, v = key_value.permute(3, 0, 2, 1, 4)
         q = self.queries.expand(batch * frames, -1, -1, -1)
-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias)
+        x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias.unsqueeze(0))
         x = self.out(x.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
 
         value, gate = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)
@@ -301,7 +316,11 @@ class Separator(nn.Module):
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
         x = torch.view_as_real(spectrum).movedim(-1, 3).flatten(1, 3)
-        masks = self._transform(x.to(residuals[0].dtype), residuals, embedding).float()
+        target_dtype = residuals[0].dtype
+        if target_dtype == torch.float16:
+            peak = x.abs().amax(dim=(1, 2, 3), keepdim=True)
+            x = x / (peak / 32768.0).clamp(min=1.0)
+        masks = self._transform(x.to(target_dtype), residuals, embedding).float()
         real, imaginary = masks.unflatten(1, (2, self.outputs, inputs, channels)).unbind(1)
         spectrum = (torch.complex(real, imaginary) * spectrum.unsqueeze(1)).sum(2)
 
