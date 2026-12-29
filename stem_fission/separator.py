@@ -412,6 +412,10 @@ class Separator(nn.Module):
         if micro_batch and transform is self._transform:
             raw_masks = self._transform(x_in, residuals, embedding, micro_batch=True)
         else:
+            if transform is not self._transform:
+                # Pre-populate rotary cache outside torch.compile so call #1 does not graph-break
+                # on dict insertion and recompile on call #2 when the cache hits.
+                self._warm_rotary_cache(x_in.shape[2], device)
             raw_masks = transform(x_in, residuals, embedding)
         masks = raw_masks.to(device=spec_sources.device, dtype=torch.float32)
         real, imaginary = masks.unflatten(1, (2, self.outputs, inputs, channels)).unbind(1)
@@ -420,6 +424,21 @@ class Separator(nn.Module):
         spectrum = spectrum.flatten(0, 2).transpose(1, 2)
         estimates = torch.istft(spectrum, N_FFT, HOP_LENGTH, window=window, length=samples)
         return estimates.unflatten(0, (batch, self.outputs, channels)).to(device)
+
+    def _warm_rotary_cache(self, frames: int, device: torch.device) -> None:
+        _rotary(self.config.bands, device)
+        cur = frames
+        stride = 1
+        skip_lengths: list[int] = []
+        _rotary(cur, device)
+        for next_stride in self.config.strides:
+            if next_stride > stride:
+                skip_lengths.append(cur)
+                cur = (cur + 1) // 2
+            elif next_stride < stride:
+                cur = skip_lengths.pop()
+            stride = next_stride
+            _rotary(cur, device)
 
     def _transform(
         self,

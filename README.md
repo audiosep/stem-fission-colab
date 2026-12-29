@@ -15,9 +15,9 @@ Stem Fission is a music source separation model. It takes a song and splits it i
 
 | Model | Input | Stems | Total Parameters | Storage Needed | Peak VRAM |
 |---|---|---|---|---|---|
-| `v1-Large` (default) | Song | `vocals`, `drums`, `bass`, `other` | 1034M | 4.1 GB | ~4.1 GiB compiled / ~5.7 GiB eager (`fp16`); ~3.9 GiB with `--low-vram` |
-| `v1-Small` | Song | `vocals`, `drums`, `bass`, `other` | 444M | 1.8 GB | ~3.1 GiB eager (`fp16`) |
-| `dereverb-v1-Large` | Isolated vocals | `vocals`, `reverb` | 909M | 3.6 GB | ~5.1 GiB compiled / ~6.7 GiB eager (`fp16`) |
+| `v1-Large` (default) | Song | `vocals`, `drums`, `bass`, `other` | 1034M | 4.1 GB | ~4.1 GiB compiled / ~5.7 GiB eager (`bf16` / `fp16`); ~2.2 GiB with `--low-vram` |
+| `v1-Small` | Song | `vocals`, `drums`, `bass`, `other` | 444M | 1.8 GB | ~2.3 GiB compiled (`bf16`) / ~3.1 GiB eager (`fp16`) |
+| `dereverb-v1-Large` | Isolated vocals | `vocals`, `reverb` | 909M | 3.6 GB | ~3.9 GiB compiled (`bf16`) / ~5.1 GiB compiled (`fp16`) |
 
 `v1-Large` is our highest quality model. `v1-Small` is our smaller model for on-device inference, and it runs around 40x faster than the large model. Use `v1-Small` when you need fast results, or when you need to run on consumer hardware.
 
@@ -97,7 +97,7 @@ quality setting (`--quality`, or `quality` in Python) sets both the overlap amou
 
 `v1-Small` defaults to `medium`, while the others default to `highest`. `medium`, `high`, and `highest` keep their exact original definitions.
 
-Additional CLI flags (and matching arguments on `StemSeparator.from_pretrained`): `--passes-per-stem` (e.g. `vocals=3,drums=2,bass=2`), `--adaptive-exit-db` (early-exit threshold in dB, e.g. `-25`), `--low-vram` (staged encoder offload and micro-batching), `--fp8` (dynamic FP8 W8A8 via `torchao` on `sm_89+` GPUs such as L4, RTX 4090, and H100), `--no-compile` (skip `torch.compile(mode="default")` on CUDA), and `-q`/`--quiet` (hide the progress bar).
+Additional CLI flags (and matching arguments on `StemSeparator.from_pretrained`): `--passes-per-stem` (e.g. `vocals=3,drums=2,bass=2`), `--adaptive-exit-db` (early-exit threshold in dB, e.g. `-25`), `--low-vram` (staged encoder offload and micro-batching), `--fp8` (experimental dynamic FP8 W8A8 via `torchao` on `sm_89+` GPUs; `torchao 0.10.0` measured slower than `bf16` on L4, so leave off unless testing a newer `torchao`), `--no-compile` (skip `torch.compile(mode="default")` on CUDA), and `-q`/`--quiet` (hide the progress bar).
 
 `v1-Large` runs one network per stem, so separating *only* the vocals (or bass, or drums) takes one third of the time (`other` is the residual and requires all three separators). `v1-Small` separates everything jointly, so that doesn't apply for it.
 
