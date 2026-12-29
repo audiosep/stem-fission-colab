@@ -21,11 +21,22 @@ EXTENSIBLE = 0xFFFE
 def load_audio(path: str | Path) -> tuple[Tensor, int]:
     """Reads an audio file into a waveform [channels, samples] and its sample rate.
 
-    TorchCodec decodes everything but common WAV files.
+    Common WAV files use the built-in reader. Other formats use libsndfile when possible,
+    with TorchCodec as a fallback.
     """
     path = Path(path)
     if path.suffix.lower() == ".wav" and (wav := _load_wav(path)) is not None:
         return wav
+    try:
+        import soundfile as sf
+
+        samples, sample_rate = sf.read(path, dtype="float32", always_2d=True)
+    except (ImportError, OSError, RuntimeError):
+        pass
+    else:
+        if samples.size:
+            return torch.from_numpy(samples.T.copy()), sample_rate
+
     from torchcodec.decoders import AudioDecoder  # needs FFmpeg
 
     samples = AudioDecoder(path).get_all_samples()
@@ -71,18 +82,21 @@ def save_wav(path: str | Path, waveform: Tensor, sample_rate: int) -> None:
     """Writes ``waveform`` [channels, samples] to a 32-bit float WAV file."""
     channels, samples = waveform.shape
     frame_size = 4 * channels
-    data_size = frame_size * samples
-    fmt_chunk = struct.pack("<HHIIHHH", FLOAT, channels, sample_rate, frame_size * sample_rate, frame_size, 32, 0)
-    fact_chunk = struct.pack("<I", samples)
-    body_size = 4 + (8 + len(fmt_chunk)) + (8 + len(fact_chunk)) + (8 + data_size)
-    with Path(path).open("wb") as file:
-        file.write(b"RIFF" + struct.pack("<I", body_size) + b"WAVE")
-        file.write(b"fmt " + struct.pack("<I", len(fmt_chunk)) + fmt_chunk)
-        file.write(b"fact" + struct.pack("<I", len(fact_chunk)) + fact_chunk)
-        file.write(b"data" + struct.pack("<I", data_size))
-        if samples:
-            cpu_wave = waveform.detach().to("cpu", torch.float32)
-            chunk = max(1, sample_rate)
-            for start in range(0, samples, chunk):
-                end = min(start + chunk, samples)
-                file.write(cpu_wave[:, start:end].T.contiguous().numpy().tobytes())
+    data = bytearray(frame_size * samples)
+    if data:
+        torch.frombuffer(data, dtype=torch.float32).copy_(waveform.T.flatten())
+    chunks: dict[bytes, bytes | bytearray] = {
+        b"fmt ": struct.pack("<HHIIHHH", FLOAT, channels, sample_rate, frame_size * sample_rate, frame_size, 32, 0),
+        b"fact": struct.pack("<I", samples),
+        b"data": data,
+    }
+    body = b"WAVE" + b"".join(name + struct.pack("<I", len(content)) + content for name, content in chunks.items())
+    Path(path).write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+
+def save_flac(path: str | Path, waveform: Tensor, sample_rate: int) -> None:
+    """Writes ``waveform`` [channels, samples] to a 16-bit PCM FLAC file."""
+    import soundfile as sf
+
+    samples = waveform.detach().to("cpu", torch.float32).T.contiguous().numpy()
+    sf.write(path, samples, sample_rate, format="FLAC", subtype="PCM_16")
