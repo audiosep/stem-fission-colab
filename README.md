@@ -13,24 +13,24 @@
 
 Stem Fission is a music source separation model. It takes a song and splits it into vocals, bass, drums, and other instruments. At the time of release, it's state-of-the-art, providing extremely high quality results. Human listeners rate the quality of its outputs just as highly as ground truth stems (on average).
 
-| Model | Input | Stems | Total Parameters | Storage Needed | vRAM Needed at bf16 |
+| Model | Input | Stems | Total Parameters | Storage Needed | Peak VRAM |
 |---|---|---|---|---|---|
-| `v1-Large` (default) | Song | `vocals`, `drums`, `bass`, `other` | 1034M | 4.1 GB| 7 GB |
-| `v1-Small` | Song | `vocals`, `drums`, `bass`, `other` | 444M | 1.8 GB | 4 GB |
-| `dereverb-v1-Large` | Isolated vocals | `vocals`, `reverb` | 909M | 3.6 GB | 7 GB |
+| `v1-Large` (default) | Song | `vocals`, `drums`, `bass`, `other` | 1034M | 4.1 GB | ~4.1 GiB compiled / ~5.7 GiB eager (`fp16` T4); ~3.9 GiB with `--low-vram` |
+| `v1-Small` | Song | `vocals`, `drums`, `bass`, `other` | 444M | 1.8 GB | ~3.1 GiB eager (`fp16` T4) |
+| `dereverb-v1-Large` | Isolated vocals | `vocals`, `reverb` | 909M | 3.6 GB | 7 GB (`bf16`, upstream) |
 
 `v1-Large` is our highest quality model. `v1-Small` is our smaller model for on-device inference, and it runs around 40x faster than the large model. Use `v1-Small` when you need fast results, or when you need to run on consumer hardware.
 
-This repository contains the reference inference code for the model. However, inference can be optimized much further using tuned kernels (which are not provided here, but are relatively easy to create given this implementation).
+This fork builds on the reference inference code with lossless speedups and broader accelerator support: automatic precision (`bfloat16` on TPU/XLA and Ampere+ CUDA, `float16` on pre-Ampere CUDA such as T4, `float32` on CPU), `torch.compile(mode="default")` enabled by default on CUDA, native CUDA `F.rms_norm` on PyTorch >= 2.14, Triton fused in-place RoPE on eager CUDA, `channels_last` 2D convolutions, padded/8-aligned `SpectralAttention`, cached rotary/window/mel tensors, batched resampling, TPU/XLA CPU STFT/ISTFT fallback, and opt-in `--low-vram` mode.
 
 ## Installation
 
-Stem Fission needs Python 3.11 or later. A GPU is strongly recommended.
+Stem Fission needs Python 3.11 or later. A CUDA GPU or TPU (XLA/TorchTPU) is strongly recommended.
 
 Install the command-line tool with [uv](https://docs.astral.sh/uv/getting-started/installation/). This example uses Python 3.12.
 
 ```bash
-uv tool install --python 3.12 git+https://github.com/facebookresearch/stem-fission
+uv tool install --python 3.12 git+https://github.com/poiqazwsx/stem-fission
 ```
 
 If your shell can't find `stem-fission`, run `uv tool update-shell` and restart your shell.
@@ -65,7 +65,7 @@ stem-fission vocals.wav --model dereverb-v1-Large
 To use Stem Fission in Python, run `uv add` in your project directory.
 
 ```bash
-uv add git+https://github.com/facebookresearch/stem-fission
+uv add git+https://github.com/poiqazwsx/stem-fission
 ```
 
 ```python
@@ -83,9 +83,7 @@ stem of `dereverb-v1-Large` are the residuals after subtracting the other stems,
 
 ## Quality Settings
 
-As noted above, this reference implementation is not optimized for speed, so tuned kernels can be used to speed up separation significantly. However, we do provide various quality settings here in order to control the tradeoff of quality vs speed.
-
-Songs are separated in overlapping chunks of 8 seconds, and `v1-Large` can refine its estimates in several passes. The
+All quality presets automatically benefit from the lossless optimizations above. Songs are separated in overlapping chunks of 8 seconds, and `v1-Large` can refine its estimates in several passes. The
 quality setting (`--quality`, or `quality` in Python) sets both the overlap amounts, as well as how many passes are performed:
 
 | Quality | Passes (`v1-Large` only) | Chunks per sample | Time for `v1-Large` | Time for `v1-Small` |
@@ -93,10 +91,15 @@ quality setting (`--quality`, or `quality` in Python) sets both the overlap amou
 | `medium` | 1 | 2 | 1× | 1× |
 | `high` | 3 | 2 | 3× | 1× |
 | `highest` | 3 | 4 | 6× | 2× |
+| `high-2p` *(opt-in)* | 2 | 2 | 2× | 1× |
+| `highest-2p` *(opt-in)* | 2 | 4 | 4× | 2× |
+| `highest-322` *(opt-in)* | 3 (`vocals`), 2 (`drums`, `bass`) | 4 | ~4.7× | 2× |
 
-`v1-Small` defaults to `medium`, while the others default to `highest`.
+`v1-Small` defaults to `medium`, while the others default to `highest`. The opt-in presets (`high-2p`, `highest-2p`, `highest-322`) are off by default; `medium`, `high`, and `highest` keep their exact original definitions.
 
-`v1-Large` runs one network per stem, so separating *only* the vocals (or bass, or drums) takes one third of the time. `v1-Small` separates everything jointly, so that doesn't apply for it.
+Additional opt-in flags in the CLI (and matching arguments on `StemSeparator.from_pretrained`): `--passes-per-stem` (e.g. `vocals=3,drums=2,bass=2`), `--adaptive-exit-db` (early-exit threshold in dB, e.g. `-25`), `--low-vram` (staged encoder offload and micro-batching), and `--no-compile` (skip `torch.compile(mode="default")` on CUDA).
+
+`v1-Large` runs one network per stem, so separating *only* the vocals (or bass, or drums) takes one third of the time (`other` is the residual and requires all three separators). `v1-Small` separates everything jointly, so that doesn't apply for it.
 
 ## Weights
 
