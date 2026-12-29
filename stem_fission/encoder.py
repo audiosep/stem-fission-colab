@@ -94,9 +94,16 @@ class AudioEncoder(nn.Module):
         separator frames that start within the audio.
         """
         frames = math.ceil(audio.shape[-1] / separator.HOP_LENGTH)
-        mono = resample(self._downmix(audio), separator.SAMPLE_RATE, SAMPLE_RATE)
-        mono = F.pad(mono, (0, max(0, STEP_LENGTH - mono.shape[-1])))  # at least one step
-        features = self._encode(log_mel_spectrogram(mono).to(self.norm.weight.dtype))
+        if audio.device.type in ("xla", "tpu"):
+            # Run resample/STFT/mel on CPU to avoid XLA complex-tensor and Kaiser-sinc limitations.
+            mono = resample(self._downmix(audio.cpu()), separator.SAMPLE_RATE, SAMPLE_RATE)
+            mono = F.pad(mono, (0, max(0, STEP_LENGTH - mono.shape[-1])))  # at least one step
+            mel = log_mel_spectrogram(mono).to(device=audio.device, dtype=self.norm.weight.dtype)
+        else:
+            mono = resample(self._downmix(audio), separator.SAMPLE_RATE, SAMPLE_RATE)
+            mono = F.pad(mono, (0, max(0, STEP_LENGTH - mono.shape[-1])))  # at least one step
+            mel = log_mel_spectrogram(mono).to(self.norm.weight.dtype)
+        features = self._encode(mel)
         return F.layer_norm(self._interpolate(features, frames), (FEATURE_DIM,))
 
     def _downmix(self, audio: Tensor) -> Tensor:
@@ -143,5 +150,6 @@ class AudioEncoder(nn.Module):
         position = position.clamp(0, last_step)
         left = position.long()
         right = (left + 1).clamp(max=last_step)
-        weight = (position - left).to(features.dtype)
-        return torch.lerp(features[:, left], features[:, right], weight[:, None, None])
+        weight = (position - left).to(features.dtype)[:, None, None]
+        left_features = features[:, left]
+        return left_features + weight * (features[:, right] - left_features)

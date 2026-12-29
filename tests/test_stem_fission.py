@@ -19,7 +19,8 @@ from torch import Tensor, nn
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig
-from stem_fission.pipeline import CHUNK_LENGTH, _default_dtype
+from stem_fission.pipeline import CHUNK_LENGTH, _default_device, _default_dtype
+from stem_fission.rotary import apply_rotary, rotary_embedding
 from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, RMSNorm, Separator, SeparatorConfig
 
 ENCODER = EncoderConfig(dim=128, depth=1, heads=2)
@@ -389,6 +390,57 @@ class Float16SafetyTest(unittest.TestCase):
             self.assertEqual(_default_dtype(torch.device("cuda")), torch.float16)
         with patch("torch.cuda.get_device_capability", return_value=(8, 0)):
             self.assertEqual(_default_dtype(torch.device("cuda")), torch.bfloat16)
+
+
+class TpuSupportTest(unittest.TestCase):
+    def test_real_rotary_matches_complex_reference(self) -> None:
+        torch.manual_seed(0)
+        angles = torch.randn(32, 16)
+        x = torch.randn(2, 4, 32, 32)
+        ref = torch.view_as_real(
+            torch.view_as_complex(x.float().unflatten(-1, (-1, 2))) * torch.polar(torch.ones_like(angles), angles)
+        ).flatten(-2)
+        torch.testing.assert_close(apply_rotary(x, rotary_embedding(angles)), ref, rtol=1e-6, atol=1e-6)
+        x_bf16 = x.to(torch.bfloat16)
+        y_bf16 = apply_rotary(x_bf16, rotary_embedding(angles))
+        self.assertEqual(y_bf16.dtype, torch.bfloat16)
+        self.assertTrue(y_bf16.isfinite().all())
+
+    def test_default_dtype_selects_bf16_for_tpu_and_xla(self) -> None:
+        class FakeDevice:
+            def __init__(self, device_type: str) -> None:
+                self.type = device_type
+
+        self.assertEqual(_default_dtype(FakeDevice("xla")), torch.bfloat16)
+        self.assertEqual(_default_dtype(FakeDevice("tpu")), torch.bfloat16)
+
+    def test_default_device_prefers_cuda_then_tpu_then_cpu(self) -> None:
+        with patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(_default_device(), torch.device("cuda"))
+        fake_xla = type("FakeXLA", (), {"device": staticmethod(lambda: "xla:0")})
+        fake_xr = type("FakeXR", (), {"device_type": staticmethod(lambda: "TPU")})
+        with (
+            patch("torch.cuda.is_available", return_value=False),
+            patch.dict("sys.modules", {"torch_xla": fake_xla, "torch_xla.runtime": fake_xr}),
+        ):
+            self.assertEqual(_default_device(), "xla:0")
+        with (
+            patch("torch.cuda.is_available", return_value=False),
+            patch.dict("sys.modules", {"torch_xla": None, "torch_xla.runtime": None}),
+        ):
+            self.assertEqual(_default_device(), torch.device("cpu"))
+
+    def test_models_stay_finite_in_bfloat16(self) -> None:
+        audio = 0.1 * torch.randn(1, 2, SAMPLE_RATE)
+        encoder = random_model(AudioEncoder, ENCODER).to(torch.bfloat16)
+        for variant, config in VARIANTS.items():
+            separator = random_model(Separator, config).to(torch.bfloat16)
+            with self.subTest(variant=variant):
+                features = encoder(audio)
+                stems = separator(audio, features, passes=2)
+                self.assertTrue(features.isfinite().all())
+                self.assertTrue(stems.isfinite().all())
+                self.assertEqual(stems.dtype, torch.float32)
 
 
 if __name__ == "__main__":

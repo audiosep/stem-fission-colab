@@ -21,8 +21,33 @@ from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator
 CHUNK_LENGTH = 8 * SAMPLE_RATE
 
 
+def _default_device() -> torch.device:
+    """Selects CUDA, then TPU (TorchTPU or PyTorch/XLA), and falls back to CPU."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch, "tpu") and callable(getattr(torch.tpu, "is_available", None)) and torch.tpu.is_available():
+        return torch.device("tpu")
+    try:
+        import torch_xla
+        import torch_xla.runtime as xr
+    except ImportError:
+        return torch.device("cpu")
+    try:
+        if xr.device_type() == "TPU":
+            if hasattr(torch_xla, "device"):
+                return torch_xla.device()
+            import torch_xla.core.xla_model as xm
+
+            return xm.xla_device()
+    except RuntimeError:
+        pass
+    return torch.device("cpu")
+
+
 def _default_dtype(device: torch.device) -> torch.dtype:
-    """Selects bfloat16 on Ampere+ CUDA, float16 on pre-Ampere CUDA (e.g. T4), and float32 otherwise."""
+    """Selects bfloat16 on TPU/XLA and Ampere+ CUDA, float16 on pre-Ampere CUDA (e.g. T4), and float32 otherwise."""
+    if device.type in ("xla", "tpu"):
+        return torch.bfloat16
     if device.type != "cuda":
         return torch.float32
     major, _ = torch.cuda.get_device_capability(device)
@@ -81,8 +106,9 @@ class StemSeparator:
             stems: Stems to separate, by default all that the model supports.
             quality: "medium", "high" or "highest", from fastest to best. Defaults to "medium"
                 for v1-Small and to "highest" for the other models.
-            device: Defaults to CUDA when it is available and to the CPU otherwise.
-            dtype: Defaults to bfloat16 on Ampere+ CUDA, float16 on pre-Ampere CUDA, and float32 otherwise.
+            device: Defaults to CUDA, then TPU/XLA when available, and to the CPU otherwise.
+            dtype: Defaults to bfloat16 on TPU/XLA and Ampere+ CUDA, float16 on pre-Ampere CUDA,
+                and float32 otherwise.
             weights_dir: Directory that holds the weights or that they are downloaded to,
                 by default PyTorch's hub directory.
         """
@@ -93,7 +119,9 @@ class StemSeparator:
             raise ValueError("stems must name at least one stem")
         if unknown := set(stems) - set(spec.stems):
             raise ValueError(f"{model} separates {', '.join(spec.stems)}, not {', '.join(sorted(unknown))}")
-        device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if isinstance(device, str) and device.startswith("xla"):
+            import torch_xla  # noqa: F401 - registers the xla device type
+        device = torch.device(device) if device is not None else _default_device()
         dtype = dtype or _default_dtype(device)
 
         load = partial(load_pretrained, device=device, dtype=dtype, weights_dir=weights_dir)
@@ -138,8 +166,9 @@ class StemSeparator:
     def _resample(self, waveform: Tensor, source_rate: int, target_rate: int) -> Tensor:
         if source_rate == target_rate:
             return waveform
+        resample_device = torch.device("cpu") if self.device.type in ("xla", "tpu") else self.device
         return torchaudio.functional.resample(
-            waveform.to(self.device),
+            waveform.to(resample_device),
             source_rate,
             target_rate,
             lowpass_filter_width=64,

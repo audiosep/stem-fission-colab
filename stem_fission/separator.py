@@ -311,8 +311,11 @@ class Separator(nn.Module):
     def _estimate(self, sources: Tensor, residuals: list[Tensor], embedding: Tensor | None = None) -> Tensor:
         """Masks ``sources`` [batch, inputs, channels, samples] into [batch, outputs, channels, samples]."""
         batch, inputs, channels, samples = sources.shape
-        window = torch.hann_window(N_FFT, device=sources.device)
-        spectrum = torch.stft(sources.flatten(0, 2), N_FFT, HOP_LENGTH, window=window, return_complex=True)
+        device = sources.device
+        # Run complex STFT/ISTFT on CPU for TPU/XLA devices where complex ops are unsupported or slow.
+        spec_sources = sources.cpu() if device.type in ("xla", "tpu") else sources
+        window = torch.hann_window(N_FFT, device=spec_sources.device)
+        spectrum = torch.stft(spec_sources.flatten(0, 2), N_FFT, HOP_LENGTH, window=window, return_complex=True)
         spectrum = spectrum.transpose(1, 2).unflatten(0, (batch, inputs, channels))
 
         x = torch.view_as_real(spectrum).movedim(-1, 3).flatten(1, 3)
@@ -320,13 +323,15 @@ class Separator(nn.Module):
         if target_dtype == torch.float16:
             peak = x.abs().amax(dim=(1, 2, 3), keepdim=True)
             x = x / (peak / 32768.0).clamp(min=1.0)
-        masks = self._transform(x.to(target_dtype), residuals, embedding).float()
+        masks = self._transform(x.to(device=device, dtype=target_dtype), residuals, embedding).to(
+            device=spec_sources.device, dtype=torch.float32
+        )
         real, imaginary = masks.unflatten(1, (2, self.outputs, inputs, channels)).unbind(1)
         spectrum = (torch.complex(real, imaginary) * spectrum.unsqueeze(1)).sum(2)
 
         spectrum = spectrum.flatten(0, 2).transpose(1, 2)
         estimates = torch.istft(spectrum, N_FFT, HOP_LENGTH, window=window, length=samples)
-        return estimates.unflatten(0, (batch, self.outputs, channels))
+        return estimates.unflatten(0, (batch, self.outputs, channels)).to(device)
 
     def _transform(self, spectrum: Tensor, residuals: list[Tensor], embedding: Tensor | None) -> Tensor:
         """Predicts masks from ``spectrum`` [batch, channels, frames, freqs]."""

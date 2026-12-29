@@ -31,7 +31,7 @@ def main() -> None:
     parser.add_argument("--quality", choices=QUALITY, help="default: medium for v1-Small, highest for the other models")
     parser.add_argument("--output-dir", type=Path, default=Path("separated"), help="default: %(default)s")
     parser.add_argument("--weights-dir", type=Path, help="where weights are read from and downloaded to")
-    parser.add_argument("--device", help="PyTorch device (default: cuda if available, otherwise cpu)")
+    parser.add_argument("--device", help="PyTorch device (default: cuda, then tpu/xla if available, otherwise cpu)")
     args = parser.parse_args()
     if len({song.stem for song in args.songs}) < len(args.songs):
         parser.error("songs must have distinct file names, ignoring extensions")
@@ -57,7 +57,7 @@ def main() -> None:
         weights_dir=args.weights_dir,
     )
     if args.device is None and separator.device.type == "cpu":
-        print("Using cpu (no CUDA device found); pass --device to use another accelerator.", file=sys.stderr)
+        print("Using cpu (no CUDA or TPU device found); pass --device to use another accelerator.", file=sys.stderr)
     for song in args.songs:
         waveform, sample_rate = load_audio(song)
         directory = args.output_dir / song.stem
