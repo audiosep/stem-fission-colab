@@ -5,7 +5,7 @@
 
 """Separation of whole songs."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 
@@ -194,15 +194,22 @@ class StemSeparator:
         return next(self.encoder.parameters()).device
 
     @torch.inference_mode()
-    def separate(self, waveform: Tensor, sample_rate: int) -> dict[str, Tensor]:
+    def separate(
+        self,
+        waveform: Tensor,
+        sample_rate: int,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Tensor]:
         """Separates ``waveform`` [channels, samples] into stereo stems of the same length and sample rate.
 
-        Mono input is treated as stereo with two equal channels.
+        Mono input is treated as stereo with two equal channels. If provided, ``progress(done, total)``
+        is called as separation progresses.
         """
         if waveform.ndim != 2 or waveform.shape[0] not in (1, CHANNELS) or waveform.shape[1] == 0:
             raise ValueError(f"expected a mono or stereo waveform [channels, samples], got {list(waveform.shape)}")
         waveform = waveform.to("cpu", torch.float32).expand(CHANNELS, -1)
-        estimates = self._separate_song(self._resample(waveform, sample_rate, SAMPLE_RATE))
+        estimates = self._separate_song(self._resample(waveform, sample_rate, SAMPLE_RATE), progress=progress)
         names = list(estimates)
         if names and sample_rate != SAMPLE_RATE:
             stacked = torch.stack([estimates[name] for name in names], dim=0)
@@ -253,7 +260,12 @@ class StemSeparator:
             micro_batch=self.low_vram,
         )
 
-    def _separate_song(self, mixture: Tensor) -> dict[str, Tensor]:
+    def _separate_song(
+        self,
+        mixture: Tensor,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Tensor]:
         """Separates ``mixture`` [channels, samples] at ``SAMPLE_RATE`` into stems of the same shape."""
         samples = mixture.shape[-1]
         hop = CHUNK_LENGTH // self.overlap
@@ -271,13 +283,20 @@ class StemSeparator:
         weight = torch.zeros(mixture.shape[-1])
         device = self.device
         if self.low_vram and device.type == "cuda":
-            return self._separate_song_staged(mixture, starts, names, total, weight, padding, samples, device)
-        for start in starts:
+            return self._separate_song_staged(
+                mixture, starts, names, total, weight, padding, samples, device, progress=progress
+            )
+        num_chunks = len(starts)
+        if progress is not None:
+            progress(0, num_chunks)
+        for index, start in enumerate(starts, start=1):
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
             window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
             estimates = self._separate_chunk(mixture[:, start:end].to(device)).cpu()
             total[..., start:end] += window * estimates
             weight[start:end] += window
+            if progress is not None:
+                progress(index, num_chunks)
         return dict(zip(names, (total / weight)[..., padding : padding + samples]))
 
     def _separate_song_staged(
@@ -290,44 +309,59 @@ class StemSeparator:
         padding: int,
         samples: int,
         device: torch.device,
+        *,
+        progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Tensor]:
         """Low-VRAM two-stage path: encoder offload followed by one separator at a time."""
-        features_list = []
-        lengths = []
-        for start in starts:
-            end = min(start + CHUNK_LENGTH, mixture.shape[-1])
-            chunk = mixture[:, start:end].unsqueeze(0).to(device)
-            feat = self.encoder(chunk)
-            features_list.append(None if feat is None else feat.cpu())
-            lengths.append(end - start)
-        self.encoder.to("cpu")
-        for separator in self.separators.values():
-            separator.to("cpu")
-        torch.cuda.empty_cache()
-
-        row = 0
-        for stems, separator in self.separators.items():
-            separator.to(device)
-            for idx, start in enumerate(starts):
-                length = lengths[idx]
-                end = start + length
+        total_steps = len(starts) * (1 + len(self.separators))
+        step = 0
+        if progress is not None:
+            progress(0, total_steps)
+        try:
+            features_list = []
+            lengths = []
+            for start in starts:
+                end = min(start + CHUNK_LENGTH, mixture.shape[-1])
                 chunk = mixture[:, start:end].unsqueeze(0).to(device)
-                mode = "reflect" if self.extend_edges and length > CHUNK_LENGTH // 2 else "constant"
-                chunk = F.pad(chunk, (0, CHUNK_LENGTH - length), mode=mode)
-                feat = features_list[idx]
-                feat_dev = None if feat is None else feat.to(device)
-                estimates = self._call_separator(separator, chunk, feat_dev, stems)[0, ..., :length].cpu()
-                window = self._window(length, first=start == 0, last=end == mixture.shape[-1])
-                total[row : row + len(stems), :, start:end] += window * estimates
-                if row == 0:
-                    weight[start:end] += window
-            row += len(stems)
-            separator.to("cpu")
+                feat = self.encoder(chunk)
+                features_list.append(None if feat is None else feat.cpu())
+                lengths.append(end - start)
+                step += 1
+                if progress is not None:
+                    progress(step, total_steps)
+            self.encoder.to("cpu")
+            for separator in self.separators.values():
+                separator.to("cpu")
             torch.cuda.empty_cache()
 
-        self.encoder.to(device)
-        for separator in self.separators.values():
-            separator.to(device)
+            row = 0
+            for stems, separator in self.separators.items():
+                separator.to(device)
+                try:
+                    for idx, start in enumerate(starts):
+                        length = lengths[idx]
+                        end = start + length
+                        chunk = mixture[:, start:end].unsqueeze(0).to(device)
+                        mode = "reflect" if self.extend_edges and length > CHUNK_LENGTH // 2 else "constant"
+                        chunk = F.pad(chunk, (0, CHUNK_LENGTH - length), mode=mode)
+                        feat = features_list[idx]
+                        feat_dev = None if feat is None else feat.to(device)
+                        estimates = self._call_separator(separator, chunk, feat_dev, stems)[0, ..., :length].cpu()
+                        window = self._window(length, first=start == 0, last=end == mixture.shape[-1])
+                        total[row : row + len(stems), :, start:end] += window * estimates
+                        if row == 0:
+                            weight[start:end] += window
+                        step += 1
+                        if progress is not None:
+                            progress(step, total_steps)
+                finally:
+                    separator.to("cpu")
+                    torch.cuda.empty_cache()
+                row += len(stems)
+        finally:
+            self.encoder.to(device)
+            for separator in self.separators.values():
+                separator.to(device)
         return dict(zip(names, (total / weight)[..., padding : padding + samples]))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:

@@ -340,8 +340,10 @@ class CommandLineTest(unittest.TestCase):
         save_wav(song, self.song, 44100)
         self.run_cli(song, "--output-dir", self.directory / "out")
         self.assertIn("--device", self.stderr.getvalue())
-        self.run_cli(song, "--device", "cpu", "--output-dir", self.directory / "out")
+        self.run_cli(song, "--device", "cpu", "--quiet", "--output-dir", self.directory / "out")
         self.assertEqual(self.stderr.getvalue(), "")
+        self.run_cli(song, "--device", "cpu", "--output-dir", self.directory / "out")
+        self.assertIn("song.wav", self.stderr.getvalue())
 
 
 class Float16SafetyTest(unittest.TestCase):
@@ -490,6 +492,47 @@ class PerformanceAndPresetsTest(unittest.TestCase):
         parsed = cli._parse_passes_per_stem("vocals=3, drums=2, bass=2")
         self.assertEqual(parsed, {"vocals": 3, "drums": 2, "bass": 2})
         self.assertIsNone(cli._parse_passes_per_stem(None))
+
+    def test_cli_rejects_unknown_or_residual_passes_per_stem(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            song = Path(directory) / "song.wav"
+            save_wav(song, torch.randn(2, 1000), 44100)
+            for bad in ("guitar=2", "other=2"):
+                with (
+                    self.subTest(bad=bad),
+                    patch("sys.argv", ["stem-fission", str(song), "--passes-per-stem", bad, "--output-dir", directory]),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    patch.object(StemSeparator, "from_pretrained") as fp,
+                    self.assertRaises(SystemExit),
+                ):
+                    cli.main()
+                fp.assert_not_called()
+
+    def test_progress_callback_reports_completion(self) -> None:
+        separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], overlap=2)
+        events: list[tuple[int, int]] = []
+        song = torch.randn(2, 2 * CHUNK_LENGTH + 100)
+        separator.separate(song, SAMPLE_RATE, progress=lambda done, total: events.append((done, total)))
+        self.assertGreater(len(events), 2)
+        self.assertEqual(events[0][0], 0)
+        self.assertEqual(events[-1][0], events[-1][1])
+        self.assertEqual([d for d, _ in events], list(range(events[-1][1] + 1)))
+
+    def test_compile_model_skips_when_disabled_or_low_vram(self) -> None:
+        fake_sep = random_model(Separator, VARIANTS["refinement"])
+        fake_enc = random_model(AudioEncoder, ENCODER)
+        with (
+            patch("stem_fission.pipeline.load_pretrained", side_effect=[fake_enc, fake_sep, fake_sep, fake_sep]),
+            patch("torch.compile") as mock_compile,
+        ):
+            StemSeparator.from_pretrained("v1-Large", device="cuda", dtype=torch.float16, compile_model=False)
+            mock_compile.assert_not_called()
+        with (
+            patch("stem_fission.pipeline.load_pretrained", side_effect=[fake_enc, fake_sep, fake_sep, fake_sep]),
+            patch("torch.compile") as mock_compile,
+        ):
+            StemSeparator.from_pretrained("v1-Large", device="cuda", dtype=torch.float16, low_vram=True)
+            mock_compile.assert_not_called()
 
 
 if __name__ == "__main__":

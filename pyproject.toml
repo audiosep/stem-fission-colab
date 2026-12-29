@@ -20,7 +20,7 @@ dependencies = [
 stem-fission = "stem_fission.cli:main"
 
 [project.urls]
-Repository = "https://github.com/facebookresearch/stem-fission"
+Repository = "https://github.com/poiqazwsx/stem-fission"
 
 [tool.setuptools]
 packages = ["stem_fission"]

@@ -8,6 +8,7 @@
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -33,6 +34,44 @@ def _parse_passes_per_stem(raw: str | None) -> dict[str, int] | None:
     return result
 
 
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+class _ProgressBar:
+    """Minimal dependency-free stderr progress bar."""
+
+    def __init__(self, label: str, *, width: int = 24, stream=None) -> None:
+        self.label = label
+        self.width = width
+        self.stream = sys.stderr if stream is None else stream
+        self.is_tty = hasattr(self.stream, "isatty") and self.stream.isatty()
+        self.start = time.monotonic()
+        self._last_pct = -1
+
+    def update(self, done: int, total: int) -> None:
+        if total <= 0:
+            return
+        pct = int(100 * done / total)
+        elapsed = time.monotonic() - self.start
+        rate = done / elapsed if elapsed > 0 and done > 0 else 0.0
+        eta = _format_duration((total - done) / rate) if rate > 0 else "--:--"
+        filled = int(self.width * done / total)
+        bar = "█" * filled + "░" * (self.width - filled)
+        line = f"{self.label} [{bar}] {done}/{total} ({pct:3d}%) {_format_duration(elapsed)}<{eta}"
+        if self.is_tty:
+            end = "\n" if done >= total else "\r"
+            print(line, end=end, file=self.stream, flush=True)
+        elif done == 0 or done >= total or pct >= self._last_pct + 25:
+            self._last_pct = pct
+            print(line, file=self.stream, flush=True)
+
+
 def _file_id(path: Path) -> tuple[int, int]:
     """Identifies a file across hard links and symbolic links."""
     stat = path.stat()
@@ -56,6 +95,7 @@ def main() -> None:
     parser.add_argument("--adaptive-exit-db", type=float, help="opt-in early-exit threshold in dB (e.g. -25)")
     parser.add_argument("--low-vram", action="store_true", help="stage encoder offload and micro-batch layers (~2.3 GiB on v1-Large fp16)")
     parser.add_argument("--no-compile", action="store_true", help="skip torch.compile(mode='default') on CUDA")
+    parser.add_argument("-q", "--quiet", action="store_true", help="hide the progress bar")
     parser.add_argument("--output-dir", type=Path, default=Path("separated"), help="default: %(default)s")
     parser.add_argument("--weights-dir", type=Path, help="where weights are read from and downloaded to")
     parser.add_argument("--device", help="PyTorch device (default: cuda, then tpu/xla if available, otherwise cpu)")
@@ -68,8 +108,18 @@ def main() -> None:
         if song.stem in (".", ".."):
             parser.error(f"{song} needs a file name before the extension")
 
+    spec = MODELS[args.model]
+    if args.passes_per_stem:
+        separable = {stem for group in spec.separator_weights for stem in group}
+        invalid = sorted(set(args.passes_per_stem) - separable)
+        if invalid:
+            parser.error(
+                f"invalid --passes-per-stem name(s) for {args.model}: {', '.join(invalid)}; "
+                f"choose from {', '.join(sorted(separable))}"
+            )
+
     inputs = {_file_id(song): song for song in args.songs}
-    stems = args.stems or MODELS[args.model].stems
+    stems = args.stems or spec.stems
     for song in args.songs:
         for stem in stems:
             output = (args.output_dir / song.stem / f"{stem}.wav").resolve()
@@ -93,7 +143,8 @@ def main() -> None:
         waveform, sample_rate = load_audio(song)
         directory = args.output_dir / song.stem
         directory.mkdir(parents=True, exist_ok=True)
-        for stem, separated in separator.separate(waveform, sample_rate).items():
+        progress = None if args.quiet else _ProgressBar(song.name).update
+        for stem, separated in separator.separate(waveform, sample_rate, progress=progress).items():
             path = directory / f"{stem}.wav"
             save_wav(path, separated, sample_rate)
             print(path)

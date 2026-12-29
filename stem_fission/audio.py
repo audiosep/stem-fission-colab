@@ -81,4 +81,8 @@ def save_wav(path: str | Path, waveform: Tensor, sample_rate: int) -> None:
         file.write(b"fact" + struct.pack("<I", len(fact_chunk)) + fact_chunk)
         file.write(b"data" + struct.pack("<I", data_size))
         if samples:
-            file.write(waveform.detach().to("cpu", torch.float32).T.contiguous().numpy().tobytes())
+            cpu_wave = waveform.detach().to("cpu", torch.float32)
+            chunk = max(1, sample_rate)
+            for start in range(0, samples, chunk):
+                end = min(start + chunk, samples)
+                file.write(cpu_wave[:, start:end].T.contiguous().numpy().tobytes())
