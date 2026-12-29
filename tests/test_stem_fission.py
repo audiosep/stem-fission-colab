@@ -417,8 +417,8 @@ class TpuSupportTest(unittest.TestCase):
     def test_default_device_prefers_cuda_then_tpu_then_cpu(self) -> None:
         with patch("torch.cuda.is_available", return_value=True):
             self.assertEqual(_default_device(), torch.device("cuda"))
-        fake_xla = type("FakeXLA", (), {"device": staticmethod(lambda: "xla:0")})
         fake_xr = type("FakeXR", (), {"device_type": staticmethod(lambda: "TPU")})
+        fake_xla = type("FakeXLA", (), {"device": staticmethod(lambda: "xla:0"), "runtime": fake_xr, "__path__": []})
         with (
             patch("torch.cuda.is_available", return_value=False),
             patch.dict("sys.modules", {"torch_xla": fake_xla, "torch_xla.runtime": fake_xr}),
