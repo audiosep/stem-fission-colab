@@ -534,6 +534,41 @@ class PerformanceAndPresetsTest(unittest.TestCase):
             StemSeparator.from_pretrained("v1-Large", device="cuda", dtype=torch.float16, low_vram=True)
             mock_compile.assert_not_called()
 
+    def test_shared_compile_compiles_once_for_identical_separators(self) -> None:
+        fake_enc = random_model(AudioEncoder, ENCODER)
+        sep_a = random_model(Separator, VARIANTS["refinement"])
+        sep_b = random_model(Separator, VARIANTS["refinement"])
+        sep_c = random_model(Separator, VARIANTS["refinement"])
+        for param in sep_b.parameters():
+            param.mul_(1.1)
+        for param in sep_c.parameters():
+            param.mul_(0.9)
+        with (
+            patch("stem_fission.pipeline.load_pretrained", side_effect=[fake_enc, sep_a, sep_b, sep_c]),
+            patch("torch.compile", side_effect=lambda fn, **_kwargs: fn) as mock_compile,
+        ):
+            model = StemSeparator.from_pretrained("v1-Large", device="cuda", dtype=torch.float16, compile_model=True)
+            self.assertEqual(mock_compile.call_count, 1)
+        mixture = 0.1 * torch.randn(1, 2, SAMPLE_RATE)
+        features = fake_enc(mixture)
+        for sep in model.separators.values():
+            compiled_fn = sep._compiled_transform
+            delattr(sep, "_compiled_transform")
+            expected = sep(mixture, features, passes=1)
+            sep._compiled_transform = compiled_fn
+            got = sep(mixture, features, passes=1)
+            torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
+
+    def test_fp8_rejects_cpu_and_pre_ada_cuda(self) -> None:
+        with patch("stem_fission.pipeline.load_pretrained"), self.assertRaisesRegex(RuntimeError, "CUDA"):
+            StemSeparator.from_pretrained("v1-Small", device="cpu", fp8=True)
+        with (
+            patch("stem_fission.pipeline.load_pretrained"),
+            patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            self.assertRaisesRegex(RuntimeError, "8.9"),
+        ):
+            StemSeparator.from_pretrained("v1-Small", device="cuda", dtype=torch.float16, fp8=True)
+
 
 if __name__ == "__main__":
     unittest.main()

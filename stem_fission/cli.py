@@ -95,6 +95,7 @@ def main() -> None:
     parser.add_argument("--adaptive-exit-db", type=float, help="opt-in early-exit threshold in dB (e.g. -25)")
     parser.add_argument("--low-vram", action="store_true", help="stage encoder offload and micro-batch layers (~2.3 GiB on v1-Large fp16)")
     parser.add_argument("--no-compile", action="store_true", help="skip torch.compile(mode='default') on CUDA")
+    parser.add_argument("--fp8", action="store_true", help="dynamic FP8 W8A8 via torchao on Ada/Hopper/Blackwell GPUs (sm_89+)")
     parser.add_argument("-q", "--quiet", action="store_true", help="hide the progress bar")
     parser.add_argument("--output-dir", type=Path, default=Path("separated"), help="default: %(default)s")
     parser.add_argument("--weights-dir", type=Path, help="where weights are read from and downloaded to")
@@ -136,6 +137,7 @@ def main() -> None:
         adaptive_exit_db=args.adaptive_exit_db,
         low_vram=args.low_vram,
         compile_model=not args.no_compile,
+        fp8=args.fp8,
     )
     if args.device is None and separator.device.type == "cpu":
         print("Using cpu (no CUDA or TPU device found); pass --device to use another accelerator.", file=sys.stderr)

@@ -12,11 +12,11 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import torchaudio
-from torch import Tensor
+from torch import Tensor, nn
 
 from stem_fission.encoder import AudioEncoder
 from stem_fission.models import MODELS, load_pretrained
-from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator
+from stem_fission.separator import CHANNELS, SAMPLE_RATE, Separator, SeparatorConfig
 
 CHUNK_LENGTH = 8 * SAMPLE_RATE
 
@@ -64,6 +64,73 @@ OPT_IN_PRESETS: dict[str, tuple[int, int, dict[str, int] | None]] = {
     "highest-322": (3, 4, {"vocals": 3, "drums": 2, "bass": 2}),
 }
 ALL_QUALITY = (*QUALITY, *OPT_IN_PRESETS)
+
+
+class _TransformProxy(nn.Module):
+    """Wraps Separator._transform so torch.func.functional_call can share one compiled graph."""
+
+    def __init__(self, separator: Separator) -> None:
+        super().__init__()
+        self.sep = separator
+
+    def forward(self, spectrum: Tensor, residuals: list[Tensor], embedding: Tensor | None) -> Tensor:
+        return self.sep._transform(spectrum, residuals, embedding)
+
+
+def _apply_fp8(separators: dict[tuple[str, ...], Separator], device: torch.device) -> None:
+    if device.type != "cuda":
+        raise RuntimeError("fp8=True requires a CUDA GPU with compute capability >= 8.9 (e.g. L4, RTX 4090, H100).")
+    major, minor = torch.cuda.get_device_capability(device)
+    if (major, minor) < (8, 9):
+        raise RuntimeError(
+            f"fp8=True requires compute capability >= 8.9 (Ada/Hopper/Blackwell), got sm_{major}{minor}."
+        )
+    try:
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
+    except ImportError:
+        try:
+            from torchao.quantization import float8_dynamic_activation_float8_weight, quantize_
+        except ImportError as error:
+            raise RuntimeError("fp8=True requires torchao with FP8 support (e.g. `pip install torchao`).") from error
+        config = float8_dynamic_activation_float8_weight()
+    else:
+        config = Float8DynamicActivationFloat8WeightConfig()
+
+    def _is_fp8_linear(module: nn.Module, _fqn: str) -> bool:
+        return (
+            isinstance(module, nn.Linear)
+            and module.in_features % 16 == 0
+            and module.out_features % 16 == 0
+        )
+
+    for separator in separators.values():
+        if isinstance(separator, Separator):
+            quantize_(separator.layers, config, filter_fn=_is_fp8_linear)
+
+
+def _compile_separators(separators: dict[tuple[str, ...], Separator], *, shared: bool) -> None:
+    groups: dict[SeparatorConfig, list[Separator]] = {}
+    for separator in separators.values():
+        if isinstance(separator, Separator):
+            groups.setdefault(separator.config, []).append(separator)
+    for group in groups.values():
+        if shared and len(group) > 1:
+            proxy = _TransformProxy(group[0])
+            compiled_fn = torch.compile(
+                lambda state, spectrum, residuals, embedding: torch.func.functional_call(
+                    proxy, state, (spectrum, residuals, embedding)
+                ),
+                mode="default",
+            )
+            for separator in group:
+                state = {
+                    **{f"sep.{name}": param for name, param in separator.named_parameters()},
+                    **{f"sep.{name}": buf for name, buf in separator.named_buffers()},
+                }
+                separator._compiled_transform = partial(compiled_fn, state)
+        else:
+            for separator in group:
+                separator._compiled_transform = torch.compile(separator._transform, mode="default")
 
 
 def _resolve_quality(
@@ -130,13 +197,14 @@ class StemSeparator:
         adaptive_exit_db: float | None = None,
         low_vram: bool = False,
         compile_model: bool = True,
+        fp8: bool = False,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
         Args:
             model: One of ``MODELS``: "v1-Large", "v1-Small" or "dereverb-v1-Large".
             stems: Stems to separate, by default all that the model supports.
-            quality: "medium", "high" or "highest" (exact defaults), or opt-in preset
+            quality: "medium", "high" or "highest" (exact defaults), or preset
                 "high-2p", "highest-2p" or "highest-322". Defaults to "medium" for v1-Small
                 and to "highest" for the other models.
             device: Defaults to CUDA, then TPU/XLA when available, and to the CPU otherwise.
@@ -149,7 +217,10 @@ class StemSeparator:
             low_vram: When True, stages encoder offload, runs one separator at a time, and
                 micro-batches attention/FFN layers (~2.3 GiB peak VRAM on v1-Large fp16).
             compile_model: When True (default) on CUDA, compiles separator ``_transform`` with
-                ``torch.compile(mode="default")`` (not combined with ``low_vram`` micro-batching).
+                ``torch.compile(mode="default")`` (shared via ``torch.func.functional_call`` across
+                identical-config separators; not combined with ``low_vram`` micro-batching).
+            fp8: When True, applies dynamic FP8 W8A8 quantization (via ``torchao``) to axial
+                linear layers on CUDA GPUs with compute capability >= 8.9 (Ada/Hopper/Blackwell).
         """
         spec = MODELS[model]
         passes, overlap, resolved_pps = _resolve_quality(
@@ -172,10 +243,10 @@ class StemSeparator:
             for names, weights in spec.separator_weights.items()
             if spec.residual in stems or not set(names).isdisjoint(stems)
         }
+        if fp8:
+            _apply_fp8(separators, device)
         if compile_model and device.type == "cuda" and not low_vram and hasattr(torch, "compile"):
-            for separator in separators.values():
-                if isinstance(separator, Separator):
-                    separator._compiled_transform = torch.compile(separator._transform, mode="default")
+            _compile_separators(separators, shared=not fp8)
         return cls(
             encoder,
             separators,
