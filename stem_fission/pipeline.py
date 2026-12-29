@@ -129,7 +129,7 @@ class StemSeparator:
         passes_per_stem: dict[str, int] | None = None,
         adaptive_exit_db: float | None = None,
         low_vram: bool = False,
-        compile_model: bool = False,
+        compile_model: bool = True,
     ) -> "StemSeparator":
         """Loads a released model, downloading its weights on first use.
 
@@ -148,7 +148,7 @@ class StemSeparator:
             adaptive_exit_db: Optional early-exit threshold in dB between refinement passes.
             low_vram: When True, stages encoder offload, runs one separator at a time, and
                 micro-batches attention/FFN layers (~2.3 GiB peak VRAM on v1-Large fp16).
-            compile_model: When True on CUDA, compiles separator ``_transform`` with
+            compile_model: When True (default) on CUDA, compiles separator ``_transform`` with
                 ``torch.compile(mode="default")`` (not combined with ``low_vram`` micro-batching).
         """
         spec = MODELS[model]
@@ -174,7 +174,7 @@ class StemSeparator:
         }
         if compile_model and device.type == "cuda" and not low_vram and hasattr(torch, "compile"):
             for separator in separators.values():
-                if hasattr(separator, "_transform"):
+                if isinstance(separator, Separator):
                     separator._compiled_transform = torch.compile(separator._transform, mode="default")
         return cls(
             encoder,
